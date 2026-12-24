@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Preparar el museo para la web</title>
+<style>
+:root{--ink:#f2ece1;--dim:#cdc2b0;--gold:#c9a45c;--line:rgba(201,164,92,.5);--sans:"Atkinson Hyperlegible","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box;margin:0}
+body{background:#1a1410;color:var(--ink);font:18px/1.55 var(--sans);padding:clamp(24px,6vh,72px) 20px 60px}
+main{max-width:640px;margin:0 auto}
+h1{font:600 clamp(36px,6vw,54px)/1.05 "Cormorant Garamond",Georgia,serif;text-wrap:balance}
+h1+p{margin-top:14px;color:var(--dim)}
+.f{margin-top:30px}
+label,.lb{display:block;font-weight:700;margin-bottom:8px}
+.help{margin-top:8px;font-size:16px;color:var(--dim)}
+input{width:100%;min-height:52px;padding:0 14px;font:inherit;color:var(--ink);background:#0f0b09;border:1px solid var(--line);border-radius:2px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row input{flex:1 1 280px;width:auto;min-width:0}
+button{min-height:52px;padding:0 20px;font:inherit;color:var(--ink);background:#241b15;border:1px solid var(--line);border-radius:2px;cursor:pointer;transition:transform 140ms cubic-bezier(.23,1,.32,1),background-color 160ms ease}
+button:active{transform:scale(.97)}button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--gold);border-color:var(--gold);color:#1d150e;font-weight:700}
+:focus-visible{outline:3px solid var(--gold);outline-offset:3px}
+#status{margin-top:18px;min-height:28px}
+#warn{margin-top:10px;color:#ffcf9a;white-space:pre-line}
+#done{margin-top:30px;padding-top:26px;border-top:1px solid var(--line)}
+#done ol{margin-top:12px;padding-left:22px}#done li{margin-top:8px}
+code{font:16px ui-monospace,Menlo,Consolas,monospace;color:#e8dcc6;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Preparar el museo para la web</h1>
+  <p>Cifra las fotos, los textos y los vídeos de la carpeta de viajes. Todo ocurre en este ordenador: esta página no envía nada.</p>
+  <div class="f">
+    <span class="lb">Carpeta de viajes</span>
+    <button id="pick" type="button">Elegir la carpeta</button>
+    <input type="file" id="dir" webkitdirectory directory multiple hidden>
+    <p class="help" id="found">La misma carpeta que se abre en el museo.</p>
+  </div>
+  <div class="f">
+    <label for="pass">Clave</label>
+    <div class="row"><input id="pass" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"><button id="gen" type="button">Generar otra</button></div>
+    <p class="help">Guárdela: sin ella no se puede abrir el museo. Si escribe una propia, use al menos 14 caracteres. Los archivos cifrados son públicos y una clave corta se puede adivinar probando.</p>
+  </div>
+  <div class="f">
+    <label for="url">Dirección de la web</label>
+    <input id="url" type="url" value="https://suprobs.github.io/museo-viajes/">
+  </div>
+  <div class="f"><button class="primary" id="go" type="button" disabled>Cifrar y descargar</button></div>
+  <p id="status" role="status"></p>
+  <p id="warn" role="alert"></p>
+  <section id="done" hidden>
+    <strong>contenido.zip descargado</strong>
+    <ol>
+      <li>Borre la carpeta <code>contenido</code> del repositorio, si ya existe.</li>
+      <li>Descomprima el zip dentro del repositorio.</li>
+      <li>Suba los cambios y comparta este enlace, que ya lleva la clave:</li>
+    </ol>
+    <p style="margin:14px 0"><code id="link"></code></p>
+    <button id="copy" type="button">Copiar el enlace</button>
+  </section>
+</main>
+<script>
+(function(){
+'use strict';
+/* Shared with index.html: how a folder becomes trips, photos and descriptions. */
+var IMG_EXT = ['jpg','jpeg','png','webp','gif','avif','bmp'];
+var VID_EXT = ['mp4','webm','mov','m4v','ogv'];
+var NOPE_EXT = ['heic','heif','tif','tiff','raw','cr2','nef'];
+var MAX_TEX = 1600;               // longest side of each photo texture (px)
+function ext(n){ var m=/\.([^.\/]+)$/.exec(n); return m?m[1].toLowerCase():''; }
+function stem(n){ return n.replace(/\.[^.\/]+$/,''); }
+var collator = new Intl.Collator('es', { numeric:true, sensitivity:'base' });
+/* "01_roma-2019.jpg" -> "Roma 2019" */
+function pretty(n){
+  var s = stem(n).replace(/_+/g,' ');
+  if (s.indexOf(' ') < 0) s = s.replace(/-+/g,' ');
+  s = s.replace(/\s+/g,' ').trim().replace(/^\d{1,3}\s*[.)-]?\s+(?=\D)/,'');
+  return s ? s.charAt(0).toUpperCase()+s.slice(1) : n;
+}
+/* Text files written in Notepad are often Windows-1252, not UTF-8. */
+function readText(file){
+  return file.arrayBuffer().then(function(buf){
+    var t = new TextDecoder('utf-8').decode(buf);
+    if (t.indexOf('�') >= 0) { try { t = new TextDecoder('windows-1252').decode(buf); } catch(e){} }
+    return t.replace(/^﻿/,'').replace(/\r\n?/g,'\n').trim();
+  });
+}
+
+var skippedPhotos = 0;
+function buildCatalog(entries){
+  entries = entries.filter(function(e){
+    return !e.path.split('/').some(function(p){ return p.charAt(0)==='.' || p==='__MACOSX' || p==='Thumbs.db'; });
+  });
+  var segs = entries.map(function(e){ return e.path.split('/'); });
+  var rootName = 'Mis viajes';
+  if (segs.length && segs.every(function(s){ return s.length>1 && s[0]===segs[0][0]; })) {
+    rootName = segs[0][0];
+    segs.forEach(function(s){ s.shift(); });
+  }
+  var groups = new Map(), bust = {};
+  skippedPhotos = 0;
+  segs.forEach(function(s,i){
+    var file = entries[i].file, name = s[s.length-1], dir = s.slice(0,-1).join('/'), e = ext(name);
+    if (!dir && /^busto\.(glb|txt)$/i.test(name)){ bust[e] = file; return; }
+    if (!groups.has(dir)) groups.set(dir, { dir:dir, images:[], texts:new Map(), videos:[] });
+    var g = groups.get(dir);
+    if (IMG_EXT.indexOf(e)>=0) g.images.push({ name:name, file:file });
+    else if (VID_EXT.indexOf(e)>=0) g.videos.push({ name:name, file:file });
+    else if (e==='txt') g.texts.set(stem(name).toLowerCase(), file);
+    else if (NOPE_EXT.indexOf(e)>=0) skippedPhotos++;
+  });
+  var out = [];
+  groups.forEach(function(g){
+    var byName = function(a,b){ return collator.compare(a.name,b.name); };
+    g.images.sort(byName); g.videos.sort(byName);
+    var title = pretty(g.dir ? g.dir.split('/').pop() : rootName);
+    var items = g.images.map(function(im){
+      var txt = g.texts.get(stem(im.name).toLowerCase()) || g.texts.get(im.name.toLowerCase());
+      return { title: pretty(im.name),
+        load: function(){ return loadFileImage(im.file); },
+        getDesc: function(){ return txt ? readText(txt) : Promise.resolve(''); } };
+    });
+    var vids = function(list){ return list.map(function(v){ return { title:pretty(v.name), file:v.file }; }); };
+    if (!g.dir) {
+      if (items.length) out.push({ sort:'', key:'__root__', title:title, items:items, videos:[] });
+      g.videos.forEach(function(v){ out.push({ sort:v.name, key:'cine:'+v.name, title:pretty(v.name), items:[], videos:vids([v]) }); });
+    } else if (items.length || g.videos.length) {
+      out.push({ sort:g.dir, key:g.dir, title:title, items:items, videos:vids(g.videos) });
+    }
+  });
+  out.sort(function(a,b){ if(a.sort==='') return -1; if(b.sort==='') return 1; return collator.compare(a.sort,b.sort); });
+  return { trips:out, bust:bust };
+}
+
+function loadFileImage(file){
+  return new Promise(function(res,rej){
+    var url = URL.createObjectURL(file), img = new Image();
+    img.decoding = 'async';
+    img.onload = function(){ var c = downscale(img); URL.revokeObjectURL(url); res(c); };
+    img.onerror = function(){ URL.revokeObjectURL(url); rej(new Error('No se pudo leer '+file.name)); };
+    img.src = url;
+  });
+}
+function downscale(img){
+  var w = img.naturalWidth||img.width, h = img.naturalHeight||img.height;
+  var k = Math.min(1, MAX_TEX/Math.max(w,h));
+  var c = document.createElement('canvas');
+  c.width = Math.max(1,Math.round(w*k)); c.height = Math.max(1,Math.round(h*k));
+  var x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+  x.drawImage(img,0,0,c.width,c.height);
+  return c;
+}
+
+var $ = function(id){ return document.getElementById(id); }, enc = new TextEncoder();
+var ITER = 600000, MAX_MB = 95, files = [], cat = null;
+var MIME = { mp4:'video/mp4', m4v:'video/mp4', mov:'video/quicktime', webm:'video/webm', ogv:'video/ogg' };
+
+function newPass(){          // 20 characters out of 32: 100 bits
+  var abc = 'abcdefghijkmnpqrstuvwxyz23456789', r = crypto.getRandomValues(new Uint8Array(20)), o = '';
+  r.forEach(function(b,i){ o += (i && i%5===0 ? '-' : '') + abc[b & 31]; });
+  return o;
+}
+$('pass').value = newPass();
+$('gen').onclick = function(){ $('pass').value = newPass(); };
+$('pick').onclick = function(){ $('dir').click(); };
+$('dir').onchange = function(e){
+  files = Array.prototype.slice.call(e.target.files||[]);
+  cat = buildCatalog(files.map(function(f){ return { path:f.webkitRelativePath||f.name, file:f }; }));
+  var p = 0, v = 0; cat.trips.forEach(function(t){ p += t.items.length; v += t.videos.length; });
+  $('found').textContent = cat.trips.length ? 'Viajes: '+cat.trips.length+'. Fotos: '+p+'. Vídeos: '+v+'.' : 'No hay fotos ni vídeos en esa carpeta.';
+  $('warn').textContent = skippedPhotos ? 'No se incluirán '+skippedPhotos+' fotos HEIC, TIFF o RAW. Conviértalas a JPG si quiere que aparezcan.' : '';
+  $('go').disabled = !cat.trips.length; $('done').hidden = true; $('status').textContent = '';
+};
+
+/* Plain zip, no compression (encrypted data does not compress) */
+var CRC = (function(){ var t = new Uint32Array(256); for (var n=0;n<256;n++){ var c = n; for (var k=0;k<8;k++) c = c&1 ? 0xEDB88320^(c>>>1) : c>>>1; t[n] = c>>>0; } return t; })();
+function crc32(a){ var c = 0xFFFFFFFF; for (var i=0;i<a.length;i++) c = CRC[(c^a[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; }
+function Zip(){ this.parts = []; this.dir = []; this.at = 0; }
+Zip.prototype.add = function(name, data){
+  var n = enc.encode(name), crc = crc32(data), h = new DataView(new ArrayBuffer(30)), d = new DataView(new ArrayBuffer(46));
+  h.setUint32(0,0x04034b50,true); h.setUint16(4,20,true); h.setUint16(12,33,true);
+  h.setUint32(14,crc,true); h.setUint32(18,data.length,true); h.setUint32(22,data.length,true); h.setUint16(26,n.length,true);
+  d.setUint32(0,0x02014b50,true); d.setUint16(4,20,true); d.setUint16(6,20,true); d.setUint16(14,33,true);
+  d.setUint32(16,crc,true); d.setUint32(20,data.length,true); d.setUint32(24,data.length,true); d.setUint16(28,n.length,true); d.setUint32(42,this.at,true);
+  this.parts.push(new Blob([h.buffer,n,data])); this.dir.push(d.buffer,n); this.at += 30+n.length+data.length; this.count = (this.count||0)+1;
+};
+Zip.prototype.blob = function(){
+  var size = this.dir.reduce(function(s,p){ return s+p.byteLength; },0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true); e.setUint16(8,this.count,true); e.setUint16(10,this.count,true); e.setUint32(12,size,true); e.setUint32(16,this.at,true);
+  return new Blob(this.parts.concat(this.dir,[e.buffer]), { type:'application/zip' });
+};
+function hex(n){ return Array.from(crypto.getRandomValues(new Uint8Array(n))).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join(''); }
+function toJpeg(c){            // a fresh JPEG: no GPS position, date or camera data from the original
+  var w = document.createElement('canvas'); w.width = c.width; w.height = c.height;
+  var x = w.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0,0,w.width,w.height); x.drawImage(c,0,0);
+  return new Promise(function(res,rej){ w.toBlob(function(b){ b ? b.arrayBuffer().then(res,rej) : rej(new Error('No se pudo convertir una foto')); }, 'image/jpeg', .86); });
+}
+
+$('go').onclick = async function(){
+  var pass = $('pass').value.trim().normalize('NFC');
+  if (pass.length < 14){ $('warn').textContent = 'La clave necesita al menos 14 caracteres.'; $('pass').focus(); return; }
+  var ui = ['go','pick','gen','pass'], warns = [];
+  ui.forEach(function(i){ $(i).disabled = true; }); $('done').hidden = true; $('warn').textContent = '';
+  try {
+    var salt = crypto.getRandomValues(new Uint8Array(16)), zip = new Zip();
+    var base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey']);
+    var key = await crypto.subtle.deriveKey({ name:'PBKDF2', hash:'SHA-256', salt:salt, iterations:ITER }, base, { name:'AES-GCM', length:256 }, false, ['encrypt']);
+    var put = async function(buf){
+      var name = hex(12)+'.bin', iv = crypto.getRandomValues(new Uint8Array(12));
+      var ct = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv:iv, additionalData:enc.encode(name) }, key, buf));
+      var out = new Uint8Array(12+ct.length); out.set(iv); out.set(ct,12); zip.add('contenido/'+name, out); return name;
+    };
+    var total = 0, n = 0; cat.trips.forEach(function(t){ total += t.items.length+t.videos.length; });
+    var step = function(){ n++; $('status').textContent = 'Cifrando '+n+' de '+total; };
+    var out = { trips:[], bust:{} };
+    for (var t of cat.trips){
+      var T = { key:t.key, title:t.title, items:[], videos:[] };
+      for (var it of t.items){
+        step();
+        try { T.items.push({ title:it.title, desc:await it.getDesc(), type:'image/jpeg', file:await put(await toJpeg(await it.load())) }); }
+        catch(e){ warns.push('Foto no incluida: '+t.title+', '+it.title+'.'); }
+      }
+      for (var v of t.videos){
+        step();
+        if (v.file.size > MAX_MB*1048576){ warns.push('Vídeo no incluido: '+v.file.name+' pesa más de '+MAX_MB+' MB y GitHub no lo admite.'); continue; }
+        T.videos.push({ title:v.title, type:MIME[ext(v.file.name)]||'video/mp4', file:await put(await v.file.arrayBuffer()) });
+      }
+      if (T.items.length || T.videos.length) out.trips.push(T);
+    }
+    if (!out.trips.length) throw new Error('No se ha podido incluir ninguna foto ni vídeo.');
+    if (cat.bust.txt) out.bust.txt = await readText(cat.bust.txt);
+    if (cat.bust.glb) out.bust.glb = await put(await cat.bust.glb.arrayBuffer());
+    var main = await put(enc.encode(JSON.stringify(out)));
+    zip.add('contenido/indice.json', enc.encode(JSON.stringify({ v:1, iter:ITER, salt:btoa(String.fromCharCode.apply(null,salt)), catalogo:main })));
+    var z = zip.blob(), a = document.createElement('a'); a.href = URL.createObjectURL(z); a.download = 'contenido.zip'; a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 60000);
+    var mb = z.size/1048576; if (mb > 900) warns.push('El contenido ocupa '+Math.round(mb)+' MB. GitHub Pages admite como máximo 1 GB.');
+    $('status').textContent = 'Listo: '+(mb<1 ? 'menos de 1' : Math.round(mb))+' MB cifrados.';
+    $('link').textContent = $('url').value.trim().replace(/#.*$/,'')+'#clave='+encodeURIComponent(pass); $('done').hidden = false;
+  } catch(e){ $('status').textContent = ''; warns.push(e.message||String(e)); }
+  $('warn').textContent = warns.join('\n');
+  ui.forEach(function(i){ $(i).disabled = false; });
+};
+$('copy').onclick = function(){ navigator.clipboard.writeText($('link').textContent).then(function(){ $('copy').textContent = 'Copiado'; setTimeout(function(){ $('copy').textContent = 'Copiar el enlace'; },1800); }); };
+})();
+</script>
+</body>
+</html>
